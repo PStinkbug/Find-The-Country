@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Find the Country</title>
+<meta name="claude:search" content="A multiplayer geography game. Players pin a named country on an unlabeled world map within 30 seconds, and the farthest pin loses one of three lives. Friends join with an invite code, or you can play solo.">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;800&display=swap" rel="stylesheet">
+<style>
+:root{--sea:#cfe6ea;--land:#f6e7bd;--line:#8a7a4c;--ink:#14323b;--panel:#fff;--go:#c2255c;--hit:#2b9348;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--sea:#10303a;--land:#4d5a45;--line:#a9b58f;--ink:#eef6ef;--panel:#19414c;color-scheme:dark}}
+:root[data-theme=dark]{--sea:#10303a;--land:#4d5a45;--line:#a9b58f;--ink:#eef6ef;--panel:#19414c;color-scheme:dark}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{background:var(--sea);color:var(--ink);font:500 15px/1.4 'Bricolage Grotesque',system-ui,sans-serif;display:flex;flex-direction:column}
+[hidden]{display:none!important}
+button,input{font:inherit;border-radius:8px;border:2px solid var(--ink);padding:9px 14px;background:var(--panel);color:var(--ink)}
+button{cursor:pointer}button.go{background:var(--go);border-color:var(--go);color:#fff;font-weight:800}button:disabled{opacity:.45;cursor:default}
+h1{font-size:clamp(2rem,8vw,3.2rem);line-height:1;margin:0 0 8px;font-weight:800}
+#home,#lobby{margin:auto;width:min(420px,92%);display:flex;flex-direction:column;gap:12px}
+#game{flex:1;min-height:0;display:flex;flex-direction:column}
+header,footer{padding:8px 12px;background:var(--panel);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#prompt{font-size:1.5rem;font-weight:800;flex:1}#time{font-size:1.5rem;font-weight:800;font-variant-numeric:tabular-nums}
+svg{flex:1;min-height:0;width:100%;touch-action:none;cursor:crosshair}
+.c{fill:var(--land);stroke:var(--line);stroke-width:.7;vector-effect:non-scaling-stroke}.c.target{fill:var(--hit)}
+line{stroke:var(--ink);stroke-dasharray:4 3;vector-effect:non-scaling-stroke}
+#players{display:flex;gap:6px 14px;flex:1;flex-wrap:wrap}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}
+#msg{width:100%;font-weight:800}#code{font-size:2.6rem;font-weight:800;letter-spacing:.15em;user-select:all}
+</style></head><body>
+<section id="home">
+<h1>Find the Country</h1><small>Version 2</small>
+<p>30 seconds to drop your pin. Farthest one loses a life. Three lives each.</p>
+<input id="name" maxlength="14" placeholder="Your name" aria-label="Your name">
+<button class="go" id="create" disabled>Create a game</button>
+<input id="join" maxlength="5" placeholder="Invite code" aria-label="Invite code">
+<button id="joinBtn" disabled>Join with code</button>
+<button id="solo" disabled>Practice solo</button>
+<p id="err" role="alert">Loading the map…</p>
+</section>
+<section id="lobby" hidden>
+<p>Send your friends this page and this code:</p><div id="code"></div>
+<div id="roster"></div>
+<button class="go" id="start">Start game</button><p id="wait">Waiting for the host to start…</p>
+</section>
+<section id="game" hidden>
+<header><span id="prompt"></span><span id="time"></span></header>
+<svg id="map" viewBox="0 0 960 500" aria-label="World map"><g id="world"></g></svg>
+<footer><div id="msg" aria-live="polite"></div><div id="players"></div>
+<button id="reset">Zoom out</button><button class="go" id="lock">Lock it in</button><button class="go" id="next">Next country</button></footer>
+</section>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/datamaps@0.5.9/dist/datamaps.world.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+const $=id=>document.getElementById(id), COLORS=['#d6336c','#1c7ed6','#e8590c','#7048e8','#0ca678','#f08c00','#495057','#c92a2a'];
+const me=Math.random().toString(36).slice(2,10);
+let store=null, code='', solo=false, room=null, players={}, unsub=[], pin=null, sent=0, seen=0, endAt=0, resolving=false, countries=[], projection, path, zoom, k=1;
+
+// In-memory stand-in for solo play, same shape as the parts of db used here
+function memory(){const data={}, subs=[];
+  const emit=()=>subs.forEach(f=>f());
+  const snap=p=>({exists:p in data,id:p.split('/').pop(),data:()=>data[p]});
+  const watch=f=>{subs.push(f);f();return()=>subs.splice(subs.indexOf(f),1)};
+  return{data,watch,load:all=>{Object.assign(data,all);emit()},doc:p=>({get:async()=>snap(p),set:async v=>{data[p]=v;emit()},onSnapshot:cb=>watch(()=>cb(snap(p)))}),
+    collection:p=>({onSnapshot:cb=>watch(()=>cb({docs:Object.keys(data).filter(x=>x.startsWith(p+'/')).map(snap)}))})}}
+
+const R=()=>store.doc('rooms/'+code), P=()=>store.doc(`rooms/${code}/players/${me}`);
+let peer=null;
+// The host's browser holds the game; a free public relay passes messages between devices
+function connect(c,hosting){return new Promise((ok,no)=>{
+  peer?.end(true);
+  const mem=memory(), base='findcountry-7q2x/'+c, up=base+'/up', down=base+'/state';
+  const link=peer=mqtt.connect('wss://broker.emqx.io:8084/mqtt');
+  const send=(t,m)=>link.publish(t,JSON.stringify(m),{qos:1});
+  let joined=false, hello;
+  const timer=setTimeout(()=>{clearInterval(hello);link.end(true);no(new Error('timeout'))},15000);
+  const done=v=>{joined=true;clearTimeout(timer);clearInterval(hello);ok(v)};
+  link.on('message',(t,raw)=>{
+    let m;try{m=JSON.parse(raw)}catch(e){return}
+    if(hosting){
+      if(m.hello)send(down,mem.data);
+      else if(m.p?.startsWith(`rooms/${c}/players/`))mem.doc(m.p).set(m.v);
+    }else{mem.load(m);if(!joined&&m['rooms/'+c])done({...mem,doc:p=>({...mem.doc(p),set:async v=>send(up,{p,v})})})}
+  });
+  let ready=false;
+  link.on('connect',()=>link.subscribe(hosting?up:down,{qos:1},err=>{
+    if(err||ready)return;ready=true;
+    if(hosting){mem.watch(()=>send(down,mem.data));done(mem)}
+    else{const ask=()=>send(up,{hello:1});ask();hello=setInterval(ask,2000)}
+  }));
+})}
+const myName=()=>$('name').value.trim()||'Player';
+const fail=m=>{$('err').textContent=m};
+const show=id=>['home','lobby','game'].forEach(s=>$(s).hidden=s!==id);
+
+async function enter(c,create){
+  try{
+    code=c;
+    if(create) await R().set({host:me,status:'lobby',round:0,used:[],lives:{}});
+    else{const s=await R().get(); if(!s.exists) return fail('No game has that code. Check it with your host.');
+      if(s.data().status!=='lobby') return fail('That game already started. Ask the host for a new one.');}
+    await P().set({name:myName(),round:0});
+    const lost=()=>{$('msg').textContent='Lost the connection. Reload and rejoin with a new game.'};
+    unsub.push(store.collection(`rooms/${code}/players`).onSnapshot(q=>{players={};q.docs.forEach(d=>players[d.id]=d.data());render()},lost));
+    unsub.push(R().onSnapshot(s=>{if(s.exists){room=s.data();render()}},lost));
+  }catch(e){fail('Could not connect. Try again.')}
+}
+const newCode=()=>Array.from({length:5},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.random()*32|0]).join('');
+async function online(c,hosting){
+  if(!window.mqtt)return fail('Multiplayer didn’t load. Reload the page.');
+  solo=false;fail('Connecting…');
+  try{store=await connect(c,hosting)}catch(e){return fail(hosting?'Could not create a game. Try again.':'Could not reach that game. Check the code and make sure the host still has it open.')}
+  fail('');await enter(c,hosting);
+}
+$('create').onclick=()=>online(newCode(),true);
+$('joinBtn').onclick=()=>online($('join').value.trim().toUpperCase()||'-',false);
+$('solo').onclick=async()=>{solo=true;store=memory();await enter('SOLO',true);nextRound()};
+$('start').onclick=()=>nextRound();
+$('next').onclick=()=>{if(room.status!=='over')return nextRound();unsub.forEach(f=>f());unsub=[];peer?.end(true);peer=null;room=null;players={};seen=sent=0;fail('');show('home')};
+
+function alive(){return Object.keys(room.lives).filter(id=>room.lives[id]>0)}
+async function nextRound(){
+  const lives=room.round?room.lives:Object.fromEntries(Object.keys(players).map(id=>[id,3]));
+  let used=room.used.length<countries.length?room.used:[];
+  let i; do i=Math.random()*countries.length|0; while(used.includes(i));
+  await R().set({host:room.host,status:'play',round:room.round+1,country:i,used:[...used,i],lives,result:{}});
+}
+
+// Kilometres from a point to the country: 0 if inside, otherwise to the nearest border
+function distance(f,pt){
+  if(d3.geoContains(f,pt))return 0;
+  const g=f.geometry, polys=g.type==='Polygon'?[g.coordinates]:g.coordinates;
+  let best=Infinity;
+  for(const poly of polys)for(const ring of poly)for(let j=1;j<ring.length;j++){
+    const along=d3.geoInterpolate(ring[j-1],ring[j]), n=Math.ceil(d3.geoDistance(ring[j-1],ring[j])*200)||1;
+    for(let s=0;s<=n;s++)best=Math.min(best,d3.geoDistance(pt,along(s/n)));
+  }
+  return Math.round(best*6371);
+}
+
+// Only the host scores, so everyone sees one answer
+async function resolve(timeUp){
+  if(resolving||room.host!==me||room.status!=='play')return;
+  const ids=alive(), inNow=id=>players[id]?.round===room.round;
+  if(!timeUp&&!ids.every(inNow))return;
+  resolving=true;
+  const f=countries[room.country], result={}, lives={...room.lives};
+  ids.forEach(id=>{const p=players[id];result[id]=inNow(id)?{at:[p.lon,p.lat],km:distance(f,[p.lon,p.lat])}:{km:99999}});
+  const worst=Math.max(...ids.map(id=>result[id].km));
+  let losers=ids.filter(id=>result[id].km===worst&&worst>(solo?500:0));
+  if(!solo&&losers.length===ids.length&&ids.every(id=>lives[id]===1))losers=[];
+  losers.forEach(id=>{lives[id]--;result[id].lost=true});
+  const left=ids.filter(id=>lives[id]>0).length;
+  try{await R().set({...room,status:left<(solo?1:2)?'over':'reveal',result,lives})}finally{resolving=false}
+}
+
+async function lockIn(){
+  if(!pin||sent===room.round||!(room.lives[me]>0))return;
+  sent=room.round;render();
+  try{await P().set({name:myName(),round:sent,lon:pin[0],lat:pin[1]})}
+  catch(e){sent=0;$('msg').textContent='Your pin did not send. Press Lock it in again.'}
+}
+$('lock').onclick=lockIn;
+
+function drawPins(){
+  const g=d3.select('#world'); g.selectAll('.mark').remove();
+  if(!room)return;
+  const dot=(ll,color)=>{const[x,y]=projection(ll);g.append('circle').attr('class','mark').attr('cx',x).attr('cy',y).attr('r',6/k).attr('fill',color).attr('stroke','#fff').attr('stroke-width',2/k)};
+  const ids=Object.keys(room.lives);
+  if(room.status==='play'){if(pin)dot(pin,COLORS[Math.max(0,ids.indexOf(me))%8]);return}
+  const c=d3.geoCentroid(countries[room.country]), [cx,cy]=projection(c);
+  ids.forEach((id,n)=>{const r=room.result[id];if(!r?.at)return;const[x,y]=projection(r.at);
+    if(r.km)g.append('line').attr('class','mark').attr('x1',x).attr('y1',y).attr('x2',cx).attr('y2',cy);
+    dot(r.at,COLORS[n%8])});
+}
+
+function render(){
+  if(!room)return;
+  const host=room.host===me;
+  if(room.status==='lobby'){show('lobby');$('code').textContent=code;
+    $('roster').textContent='In the game: '+Object.values(players).map(p=>p.name).join(', ');
+    $('start').hidden=!host;$('wait').hidden=host;$('start').disabled=Object.keys(players).length<2;return}
+  show('game');
+  const playing=room.status==='play', f=countries[room.country];
+  if(playing&&seen!==room.round){seen=room.round;sent=0;pin=null;endAt=Date.now()+30000;reset()}
+  d3.selectAll('.c').classed('target',d=>!playing&&d===f);
+  $('prompt').textContent=(playing?'Find ':'That’s ')+f.properties.name;
+  const ids=Object.keys(room.lives);
+  $('players').replaceChildren(...ids.map((id,n)=>{const s=document.createElement('span'),d=document.createElement('span');
+    d.className='dot';d.style.background=COLORS[n%8];
+    const r=room.result[id];let t=(players[id]?.name||'Player')+(id===me?' (you)':'')+' '+('♥'.repeat(room.lives[id])||'out');
+    if(playing&&players[id]?.round===room.round)t+=' ✓';
+    if(!playing&&r)t+=' · '+(r.km===99999?'no pin':r.km?r.km.toLocaleString()+' km':'nailed it')+(r.lost?' 💔':'');
+    s.append(d,t);return s}));
+  const out=!(room.lives[me]>0);
+  let msg=playing?(out?'You’re out. Watch the rest.':sent===room.round?'Locked in. Waiting for the others…':'Tap the map to place your pin, then lock it in.'):host?'':'Waiting for the host…';
+  if(room.status==='over'){const w=alive()[0];msg=solo?`Game over. You survived ${room.round-1} rounds.`:(players[w]?.name||'Nobody')+' wins!'}
+  $('msg').textContent=msg;
+  $('lock').hidden=!playing||out;$('lock').disabled=!pin||sent===room.round;
+  $('next').hidden=playing||!(host||room.status==='over');$('next').textContent=room.status==='over'?'Back to start':'Next country';
+  if(playing)$('time').textContent=Math.max(0,Math.ceil((endAt-Date.now())/1000));else $('time').textContent='';
+  drawPins();
+  if(playing)resolve(false);
+}
+
+setInterval(()=>{
+  if(room?.status!=='play')return;
+  const left=endAt-Date.now();$('time').textContent=Math.max(0,Math.ceil(left/1000));
+  if(left<=0)lockIn();
+  if(left<=-2500)resolve(true); // grace period for last-second pins to arrive
+},250);
+
+function reset(){d3.select('#map').call(zoom.transform,d3.zoomIdentity)}
+$('reset').onclick=reset;
+
+try{
+  const topo=Datamap.prototype.worldTopo;
+  const all=topojson.feature(topo,topo.objects.world).features;
+  countries=all.filter(f=>!['-99','ATA','ATF'].includes(f.id)&&d3.geoArea(f)>0.0002);
+  projection=d3.geoNaturalEarth1().fitSize([960,500],{type:'Sphere'});path=d3.geoPath(projection);
+  d3.select('#world').selectAll('path').data(all).join('path').attr('class','c').attr('d',path);
+  zoom=d3.zoom().scaleExtent([1,14]).translateExtent([[0,0],[960,500]]).clickDistance(8).on('zoom',e=>{k=e.transform.k;d3.select('#world').attr('transform',e.transform);drawPins()});
+  const svg=d3.select('#map').call(zoom).on('dblclick.zoom',null);
+  svg.on('click',e=>{
+    if(room?.status!=='play'||sent===room.round||!(room.lives[me]>0))return;
+    const ll=projection.invert(d3.pointer(e,$('world')));
+    if(ll&&Math.abs(ll[0])<=180&&Math.abs(ll[1])<=90){pin=ll;drawPins();$('lock').disabled=false}
+  });
+  $('solo').disabled=$('create').disabled=$('joinBtn').disabled=false;fail('');
+}catch(e){fail('The map didn’t load. Check your connection and reload.')}
+</script></body></html>
